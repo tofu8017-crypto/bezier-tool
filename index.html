@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>ベジェ曲線ツール (CS2風)</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      background: #2c2c2c;
+      color: #fff;
+      font-family: sans-serif;
+      overflow: hidden;
+      user-select: none;
+    }
+    #toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      background: #3c3c3c;
+      border-bottom: 1px solid #555;
+      height: 50px;
+      flex-shrink: 0;
+    }
+    .tool-btn {
+      padding: 6px 14px;
+      background: #555;
+      color: #fff;
+      border: 1px solid #666;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .tool-btn:hover { background: #666; }
+    .tool-btn.active { background: #0078d4; border-color: #005fa3; }
+    .sep { width: 1px; height: 30px; background: #555; margin: 0 4px; }
+    #mode-label {
+      margin-left: auto;
+      font-size: 12px;
+      color: #aaa;
+      min-width: 120px;
+      text-align: right;
+    }
+    #canvas-wrap {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+    }
+    #canvas {
+      display: block;
+      background: #fff;
+    }
+    #hint {
+      position: absolute;
+      bottom: 14px;
+      left: 14px;
+      background: rgba(0,0,0,0.72);
+      color: #e0e0e0;
+      padding: 10px 14px;
+      border-radius: 7px;
+      font-size: 12px;
+      line-height: 1.9;
+      pointer-events: none;
+    }
+    #hint b { color: #7ecfff; }
+  </style>
+</head>
+<body>
+
+<div id="toolbar">
+  <button class="tool-btn active" id="btn-pen">✏️ ペンツール (P)</button>
+  <button class="tool-btn" id="btn-select">↖ 選択ツール (V)</button>
+  <div class="sep"></div>
+  <button class="tool-btn" id="btn-angle">📐 角度固定 (A)</button>
+  <div class="sep"></div>
+  <button class="tool-btn" id="btn-lock">🔒 ロック (L)</button>
+  <button class="tool-btn" id="btn-unlock">🔓 ロック解除 (U)</button>
+  <div class="sep"></div>
+  <button class="tool-btn" id="btn-clear">🗑 クリア</button>
+  <div id="mode-label">ペンツール</div>
+</div>
+
+<div id="canvas-wrap">
+  <canvas id="canvas"></canvas>
+  <div id="hint">
+    <b>【ペンツール】</b> クリック: 点を追加 ／ クリック+ドラッグ: ハンドル付きで追加 ／ Esc: 描画終了<br>
+    <b>【選択ツール】</b> ドラッグ: 点・ハンドルを移動 ／ <b>Alt+ドラッグ: ハンドルを片方だけ独立して動かす</b><br>
+    <b>【角度固定】</b> ONにするとハンドルをドラッグしても角度が変わらず、長さだけ変わる<br>
+    <b>【ロック】</b> 選択中の点を固定（赤くなる） ／ ロック解除で元に戻す
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('canvas-wrap');
+const modeLabel = document.getElementById('mode-label');
+
+// --- 定数 ---
+const HIT = 9;
+const A_R = 5;
+const H_R = 4;
+
+// --- 状態 ---
+let mode = 'pen';
+let points = [];
+let closed = false;
+let selIdx = -1;
+let dragging = false;
+let dragTarget = null;
+let altDown = false;
+let penActive = false;
+let penPreview = null;
+let penDragActive = false;
+let angleLocked = false;
+
+// --- キャンバスサイズ ---
+function resize() {
+  canvas.width = wrap.clientWidth;
+  canvas.height = wrap.clientHeight;
+  render();
+}
+window.addEventListener('resize', resize);
+resize();
+
+// --- ポイント生成 ---
+function pt(x, y) {
+  return { x, y, cp1x: x, cp1y: y, cp2x: x, cp2y: y,
+           hc1: false, hc2: false, smooth: false, locked: false };
+}
+
+// --- 距離 ---
+function d(ax, ay, bx, by) {
+  return Math.sqrt((ax-bx)**2 + (ay-by)**2);
+}
+
+// --- ヒットテスト ---
+function hit(pos) {
+  // ハンドル優先
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.hc1 && d(pos.x, pos.y, p.cp1x, p.cp1y) < HIT)
+      return { type: 'cp1', index: i };
+    if (p.hc2 && d(pos.x, pos.y, p.cp2x, p.cp2y) < HIT)
+      return { type: 'cp2', index: i };
+  }
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (d(pos.x, pos.y, p.x, p.y) < HIT)
+      return { type: 'anchor', index: i };
+  }
+  return null;
+}
+
+// --- マウス座標 ---
+function pos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+// --- キーボード ---
+document.addEventListener('keydown', e => {
+  if (e.key === 'Alt') { altDown = true; e.preventDefault(); }
+  if (e.key === 'p' || e.key === 'P') setMode('pen');
+  if (e.key === 'v' || e.key === 'V') setMode('select');
+  if (e.key === 'a' || e.key === 'A') toggleAngleLock();
+  if (e.key === 'l' || e.key === 'L') doLock(true);
+  if (e.key === 'u' || e.key === 'U') doLock(false);
+  if (e.key === 'Escape') {
+    penActive = false; penDragActive = false; penPreview = null;
+    render();
+  }
+});
+document.addEventListener('keyup', e => {
+  if (e.key === 'Alt') altDown = false;
+});
+
+// --- ボタン ---
+document.getElementById('btn-pen').onclick = () => setMode('pen');
+document.getElementById('btn-select').onclick = () => setMode('select');
+document.getElementById('btn-angle').onclick = toggleAngleLock;
+document.getElementById('btn-lock').onclick = () => doLock(true);
+document.getElementById('btn-unlock').onclick = () => doLock(false);
+document.getElementById('btn-clear').onclick = () => {
+  points = []; closed = false; penActive = false;
+  penPreview = null; selIdx = -1; render();
+};
+
+function setMode(m) {
+  mode = m;
+  document.getElementById('btn-pen').classList.toggle('active', m === 'pen');
+  document.getElementById('btn-select').classList.toggle('active', m === 'select');
+  canvas.style.cursor = m === 'pen' ? 'crosshair' : 'default';
+  modeLabel.textContent = m === 'pen' ? 'ペンツール' : '選択ツール';
+  if (m === 'select') { penActive = false; penPreview = null; }
+  render();
+}
+
+function toggleAngleLock() {
+  angleLocked = !angleLocked;
+  document.getElementById('btn-angle').classList.toggle('active', angleLocked);
+  document.getElementById('btn-angle').textContent = angleLocked ? '📐 角度固定 ON (A)' : '📐 角度固定 (A)';
+}
+
+function doLock(lock) {
+  if (selIdx >= 0 && selIdx < points.length) {
+    points[selIdx].locked = lock;
+    render();
+  }
+}
+
+// --- マウスイベント ---
+canvas.addEventListener('mousedown', e => {
+  const p = pos(e);
+
+  if (mode === 'select') {
+    const h = hit(p);
+    if (h) {
+      if (h.type === 'anchor') selIdx = h.index;
+      dragging = true;
+      dragTarget = h;
+    } else {
+      selIdx = -1;
+    }
+    render();
+    return;
+  }
+
+  // ペンツール
+  if (mode === 'pen') {
+    // 最初の点に戻ってパスを閉じる
+    if (penActive && points.length > 1) {
+      const f = points[0];
+      if (d(p.x, p.y, f.x, f.y) < HIT * 1.5) {
+        closed = true;
+        penActive = false;
+        penPreview = null;
+        render();
+        return;
+      }
+    }
+
+    const newPt = pt(p.x, p.y);
+    points.push(newPt);
+    selIdx = points.length - 1;
+    penActive = true;
+    dragging = true;
+    penDragActive = false;
+    dragTarget = { type: 'newpoint', index: points.length - 1 };
+  }
+});
+
+canvas.addEventListener('mousemove', e => {
+  const p = pos(e);
+  penPreview = p;
+
+  if (mode === 'pen' && dragging && dragTarget?.type === 'newpoint') {
+    const i = dragTarget.index;
+    const pt_ = points[i];
+    if (d(p.x, p.y, pt_.x, pt_.y) > 4) {
+      penDragActive = true;
+      const dx = p.x - pt_.x, dy = p.y - pt_.y;
+      pt_.cp2x = p.x; pt_.cp2y = p.y; pt_.hc2 = true;
+      pt_.cp1x = pt_.x - dx; pt_.cp1y = pt_.y - dy; pt_.hc1 = true;
+      pt_.smooth = true;
+    }
+    render();
+    return;
+  }
+
+  if (mode === 'select' && dragging && dragTarget) {
+    const i = dragTarget.index;
+    const q = points[i];
+
+    if (dragTarget.type === 'anchor') {
+      if (q.locked) return;
+      const dx = p.x - q.x, dy = p.y - q.y;
+      q.cp1x += dx; q.cp1y += dy;
+      q.cp2x += dx; q.cp2y += dy;
+      q.x = p.x; q.y = p.y;
+    }
+
+    else if (dragTarget.type === 'cp1') {
+      if (q.locked) return;
+      if (angleLocked) {
+        // 角度固定: 元の方向を維持して長さだけ変える
+        const odx = q.cp1x - q.x, ody = q.cp1y - q.y;
+        const olen = Math.sqrt(odx**2 + ody**2);
+        if (olen > 0) {
+          const mdx = p.x - q.x, mdy = p.y - q.y;
+          const mlen = Math.sqrt(mdx**2 + mdy**2);
+          q.cp1x = q.x + (odx / olen) * mlen;
+          q.cp1y = q.y + (ody / olen) * mlen;
+        }
+      } else {
+        q.cp1x = p.x; q.cp1y = p.y;
+        if (q.smooth && !altDown) {
+          const dx = q.x - p.x, dy = q.y - p.y;
+          q.cp2x = q.x + dx; q.cp2y = q.y + dy;
+        } else if (altDown && q.smooth) {
+          q.smooth = false;
+        }
+      }
+    }
+
+    else if (dragTarget.type === 'cp2') {
+      if (q.locked) return;
+      if (angleLocked) {
+        const odx = q.cp2x - q.x, ody = q.cp2y - q.y;
+        const olen = Math.sqrt(odx**2 + ody**2);
+        if (olen > 0) {
+          const mdx = p.x - q.x, mdy = p.y - q.y;
+          const mlen = Math.sqrt(mdx**2 + mdy**2);
+          q.cp2x = q.x + (odx / olen) * mlen;
+          q.cp2y = q.y + (ody / olen) * mlen;
+        }
+      } else {
+        q.cp2x = p.x; q.cp2y = p.y;
+        if (q.smooth && !altDown) {
+          const dx = q.x - p.x, dy = q.y - p.y;
+          q.cp1x = q.x + dx; q.cp1y = q.y + dy;
+        } else if (altDown && q.smooth) {
+          q.smooth = false;
+        }
+      }
+    }
+
+    render();
+  }
+
+  if (mode === 'pen') render(); // プレビュー更新
+});
+
+canvas.addEventListener('mouseup', e => {
+  if (mode === 'pen' && dragTarget?.type === 'newpoint' && !penDragActive) {
+    const q = points[dragTarget.index];
+    q.hc1 = false; q.hc2 = false; q.smooth = false;
+  }
+  dragging = false; dragTarget = null; penDragActive = false;
+  render();
+});
+
+// カーソルが外に出たときプレビューを消す
+canvas.addEventListener('mouseleave', () => { penPreview = null; render(); });
+
+// --- 描画 ---
+function render() {
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  // グリッド
+  ctx.strokeStyle = '#ebebeb';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 20) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = 0; y < H; y += 20) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  if (points.length === 0) return;
+
+  // --- パス本体 ---
+  ctx.beginPath();
+  ctx.strokeStyle = '#222';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([]);
+
+  for (let i = 0; i < points.length; i++) {
+    const cur = points[i];
+    const nxt = points[i + 1];
+    if (i === 0) ctx.moveTo(cur.x, cur.y);
+    if (nxt) {
+      ctx.bezierCurveTo(
+        cur.hc2 ? cur.cp2x : cur.x,
+        cur.hc2 ? cur.cp2y : cur.y,
+        nxt.hc1 ? nxt.cp1x : nxt.x,
+        nxt.hc1 ? nxt.cp1y : nxt.y,
+        nxt.x, nxt.y
+      );
+    }
+  }
+
+  if (closed && points.length > 1) {
+    const last = points[points.length - 1];
+    const first = points[0];
+    ctx.bezierCurveTo(
+      last.hc2 ? last.cp2x : last.x,
+      last.hc2 ? last.cp2y : last.y,
+      first.hc1 ? first.cp1x : first.x,
+      first.hc1 ? first.cp1y : first.y,
+      first.x, first.y
+    );
+    ctx.closePath();
+  }
+  ctx.stroke();
+
+  // --- 次の点のプレビュー（ペンツール） ---
+  if (mode === 'pen' && penActive && penPreview && !dragging && points.length > 0) {
+    const last = points[points.length - 1];
+    ctx.beginPath();
+    ctx.strokeStyle = '#aaa';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.moveTo(last.x, last.y);
+    ctx.bezierCurveTo(
+      last.hc2 ? last.cp2x : last.x,
+      last.hc2 ? last.cp2y : last.y,
+      penPreview.x, penPreview.y,
+      penPreview.x, penPreview.y
+    );
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // --- ハンドル＆アンカー ---
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const showHandles = (i === selIdx) || (mode === 'select' && !dragging) || dragging && dragTarget?.index === i;
+
+    if (showHandles) {
+      ctx.strokeStyle = '#999';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+
+      if (p.hc1) {
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.cp1x, p.cp1y); ctx.stroke();
+        drawHandle(p.cp1x, p.cp1y, p.locked);
+      }
+      if (p.hc2) {
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.cp2x, p.cp2y); ctx.stroke();
+        drawHandle(p.cp2x, p.cp2y, p.locked);
+      }
+    }
+
+    // アンカー
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, A_R, 0, Math.PI * 2);
+    if (p.locked) {
+      ctx.fillStyle = '#ff4444';
+      ctx.strokeStyle = '#c00';
+    } else if (i === selIdx) {
+      ctx.fillStyle = '#0078d4';
+      ctx.strokeStyle = '#005fa3';
+    } else {
+      ctx.fillStyle = '#fff';
+      ctx.strokeStyle = '#444';
+    }
+    ctx.lineWidth = 1.5;
+    ctx.fill(); ctx.stroke();
+
+    // 最初の点に戻るときのハイライト
+    if (i === 0 && penActive && penPreview && points.length > 1) {
+      if (d(penPreview.x, penPreview.y, p.x, p.y) < HIT * 1.5) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, A_R + 5, 0, Math.PI * 2);
+        ctx.strokeStyle = '#0078d4';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function drawHandle(x, y, locked) {
+  ctx.beginPath();
+  ctx.arc(x, y, H_R, 0, Math.PI * 2);
+  ctx.fillStyle = locked ? '#ffaaaa' : '#fff';
+  ctx.strokeStyle = locked ? '#c00' : '#666';
+  ctx.lineWidth = 1;
+  ctx.fill(); ctx.stroke();
+}
+
+render();
+</script>
+</body>
+</html>
